@@ -522,6 +522,8 @@ ASK_QUIT ERRMSG   {'Lose changes in '}
          CMPI.B   #'Y',D2
          RTS
 
+         XDEF     CMD_Q
+
 CMD_Q    MOVE.B   #1,-(A7)
          BRA.S    Q_TSTFIL
 CMD_QF   CLR.B    -(A7)

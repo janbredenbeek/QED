@@ -85,11 +85,13 @@ GET_YINC MOVE.W   $28(A0),D1
          MOVEQ    #0,D0
          RTS
 
-* Read job-wide options before creating the windows. A7 initially points
-* to the return address, then the EXEC channel count and counted arguments.
-* A6 is the job data base. Returns D0 = 0 or ERR.BP; changes D0-D4/A0-A3.
-* STARTWIN holds the inner rectangle for WIN_AGN. The options use the
-* outer rectangle so callers need no knowledge of the configured border.
+* Parse leading job-wide options before any console opens.
+* In: A6 job data base. A7 points to the return address. The EXEC stack
+*     follows it: channel count, longword channel IDs, then counted string.
+* Out: D0 = 0 or ERR.BP. STARTARG/STARTLEN preserve the remaining portion
+*      for the file parser. GEOMETRY selects STARTWIN for window setup.
+*      CLOSE_EN records whether hosted input should be attempted.
+* Changes D0-D4/A0-A3/CCR. Preserves D5-D7/A4-A7.
 *
 STARTOPT MOVEQ    #0,D0
          MOVE.W   4(A7),D0
@@ -98,6 +100,12 @@ STARTOPT MOVEQ    #0,D0
          MOVE.W   (A0)+,D0
          CLR.B    CLOSE_EN(A6)
          CLR.B    GEOMETRY(A6)
+*
+* WINDEF holds the text interior, in width, height, x, y order. Convert
+* it to an outer rectangle so partial overrides use the same coordinates
+* as the command line. In Mode 4, a border of size b adds 2b pixels per
+* horizontal side and b pixels per vertical side.
+*
          LEA      WINDEF,A1
          LEA      STARTWIN(A6),A2
          MOVE.L   (A1)+,(A2)
@@ -111,6 +119,11 @@ STARTOPT MOVEQ    #0,D0
          SUB.W    D1,6(A2)
          LSL.W    #2,D1
          ADD.W    D1,(A2)
+*
+* Stop at the first token outside the startup options. The existing
+* loader will interpret that token and everything after it. A suffix
+* attached to an option letter (such as -W+) belongs to that loader.
+*
 SO_NEXT  BSR      SKIPCMD
          CMPI.W   #2,D0
          BLO      SO_DONE
@@ -119,7 +132,7 @@ SO_NEXT  BSR      SKIPCMD
          CMPI.W   #2,D0
          BEQ.S    SO_LETTER
          CMPI.B   #' ',2(A0)
-         BHI      SO_DONE           ; preserve existing attached options
+         BHI      SO_DONE
 SO_LETTER
          MOVE.B   1(A0),D1
          ANDI.B   #$DF,D1
@@ -129,6 +142,9 @@ SO_LETTER
          ADDQ.L   #2,A0
          SUBQ.W   #2,D0
          BRA.S    SO_NEXT
+*
+* The index in SO_ORDER gives the word offset in STARTWIN: W/H/X/Y.
+*
 SO_GEOM  LEA      SO_ORDER,A1
          MOVEQ    #0,D3
 SO_FIND  CMP.B    (A1)+,D1
@@ -137,7 +153,7 @@ SO_FIND  CMP.B    (A1)+,D1
          CMPI.W   #8,D3
          BLO.S    SO_FIND
          BRA.S    SO_DONE
-SO_VALUE MOVE.L   A0,A3            ; Preserve bare -W (word wrap)
+SO_VALUE MOVE.L   A0,A3            ; Save token start for the -W fallback
          MOVE.W   D0,D1
          ADDQ.L   #2,A0
          SUBQ.W   #2,D0
@@ -162,7 +178,11 @@ SO_STORE CMPI.L   #32767,D4
          MOVE.W   D4,(A2,D3.W)
          ST       GEOMETRY(A6)
          BRA      SO_NEXT
-SO_NODIG TST.W    D3               ; Width shares the legacy -W switch
+*
+* A width requires a decimal argument. Pass a bare -W back to the file
+* parser so it can still enable word wrap before a filename.
+*
+SO_NODIG TST.W    D3
          BNE.S    SO_BAD
          MOVE.L   A3,A0
          MOVE.W   D1,D0
@@ -170,6 +190,11 @@ SO_DONE  MOVE.L   A0,STARTARG(A6)
          MOVE.W   D0,STARTLEN(A6)
          TST.B    GEOMETRY(A6)
          BEQ.S    SO_OK
+*
+* Reject signed overflow at the right/bottom edge. SD.WDEF will check
+* the display bounds. Remove the border again for WIN_AGN, which builds
+* both the guardian rectangle and the interior used by its consoles.
+*
          MOVE.W   (A2),D2
          ADD.W    4(A2),D2
          BVS.S    SO_BAD
@@ -200,10 +225,13 @@ SO_BAD   MOVEQ    #ERR.BP,D0
          RTS
 SO_ORDER DC.B     'WHXY'
 
-* Set up the guardian as the managed primary for hosted keyboard input.
+* Set up the guardian as the managed primary window. This gives hosted
+* input one pointer channel for the editor and its status area.
 * In: A0 guardian channel, A1 outer rectangle, A6 job data base.
-* Out: CLOSE_EN cleared on failure. Changes D0-D3/A1/CCR.
-* Pointer Environment uses PEDEF until the job closes the guardian channel.
+* Out: CLOSE_EN cleared on failure so input falls back to the console.
+* Changes D0-D3/A1/CCR. Preserves D4-D7/A0/A2-A7.
+* PE_SWDEF retains a pointer to PEDEF in the job's data space. The record
+* stays valid until the guardian channel closes.
 *
 SET_PE   MOVEQ    #0,D1             ; No shadow
          MOVEQ    #0,D2
@@ -214,9 +242,9 @@ SET_PE   MOVEQ    #0,D1             ; No shadow
          MOVE.L   (A1)+,D2
          MOVE.L   (A1),D1
          LEA      PEDEF(A6),A1
-         CLR.L    (A1)
-         MOVE.L   D2,4(A1)
-         MOVE.L   D1,8(A1)
+         CLR.L    (A1)              ; No sub-window definition list
+         MOVE.L   D2,4(A1)          ; Main window width and height
+         MOVE.L   D1,8(A1)          ; Main window x and y
          CLR.L    PE_KEYS(A1)
          CLR.L    16(A1)
          CLR.L    20(A1)
@@ -265,8 +293,8 @@ NO_REDIR BSR      STARTOPT
 WIN_CFG
          SUBQ.W   #8,A7             ; Temp space for window parms
 WIN_AGN  MOVE.L   A7,A1
-         MOVE.L   (A2),(A1)+        ; Window LHS x,y
-         MOVE.L   4(A2),(A1)+       ; Window size
+         MOVE.L   (A2),(A1)+        ; Interior width and height
+         MOVE.L   4(A2),(A1)+       ; Interior x and y
          MOVE.W   D2,D0             ; Border size
          SUB.W    D0,-(A1)          ; Discount border size from window LHS y
          ADD.W    D0,D0             ; Border width = 2 times size
@@ -389,6 +417,7 @@ ED_CMDLN CLR.L    ENVSAV(A6)        ; Pointer to saved file environment
          QDOS     SD.POS
          LEA      SIGNON2,A1        ; Copyright message
          BSR      P_MIDDLE
+* Resume the original file parser at the first unconsumed argument.
          MOVE.L   STARTARG(A6),A0
          MOVE.W   STARTLEN(A6),D0
          SF       D2
@@ -894,6 +923,12 @@ MAINLOOP MOVE.L   TXTWIN(A6),A0
          QDOS     SD.CURE           ; else, enable cursor
 MAIN_KEY QDOS     IO.FBYTE          ; Standalone console input
          BRA.S    MAIN_GOT
+*
+* In hosted mode the same wait accepts keystrokes and job event 32.
+* Use the guardian for pointer input and restore TXTWIN before calling
+* the existing cursor and key handlers. Modal prompts keep their own
+* reads, so a close request waits until the main editing loop resumes.
+*
 MAIN_PE  QDOS     SD.CURE
 MAIN_PTR MOVE.L   GUARDWIN(A6),A0
          MOVEQ    #-1,D1
@@ -916,7 +951,9 @@ MAIN_PTRERR
          BRA.S    MAIN_KEY
 MAIN_CLOSE
          QDOS     SD.CURS
-         BRA      CMD_Q             ; Same unsaved-change check as normal Quit
+* Take the same quit path as Q. It commits any buffered line, prompts
+* before discarding changes, and returns to editing if the user declines.
+         BRA      CMD_Q
 MAIN_GOT SF       MSGPRNTD(A6)      ; clear flag
          MOVE.B   D1,D2             ; save keypress
          QDOS     SD.CURS           ; disable cursor again

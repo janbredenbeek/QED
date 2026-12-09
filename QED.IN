@@ -63,6 +63,8 @@ CMDLEN   EQU      256
 PE_RPTR  EQU      $371     Read pointer (QDOS trap encoding)
 PE_OUTL  EQU      $37A     Define managed outline
 PE_SWDEF EQU      $37D     Register window definition
+* Read Pointer takes job event bits in the high byte and pointer events
+* in the low byte. $20 requests job event 32. $01 requests a keystroke.
 PE_MASK  EQU      $20000001 Return on job event 32 or a keystroke
 PE_WAKE  EQU      8        Highest reserved pointer stroke
 PP_KEY   EQU      10       Keystroke offset in pointer record
@@ -78,6 +80,7 @@ ERR_SP   DS.L     1        Top of user stack
 ENVSAV   DS.L     1        Pointer to file environment save area
 REDIR    DS.B     1        !0 if input file redirected
          DS.W     0
+* Job-wide startup and pointer state stays outside the per-file area.
 STARTARG DS.L     1        First argument after startup options
 STARTLEN DS.W     1        Remaining argument length
 STARTWIN DS.W     4        Startup geometry in SD.WDEF order

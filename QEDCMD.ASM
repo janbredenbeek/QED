@@ -522,6 +522,9 @@ ASK_QUIT ERRMSG   {'Lose changes in '}
          CMPI.B   #'Y',D2
          RTS
 
+* Quit all open files. The command interpreter and the hosted close
+* event share this entry. It checks each modified file before release
+* and uses MAIN_ERR to resume editing if the user declines.
          XDEF     CMD_Q
 
 CMD_Q    MOVE.B   #1,-(A7)

@@ -26,7 +26,7 @@
          XREF     ERRMSG,DISPSTAT,ITOD,READNUM,FINDLINE,EL_ERR,FIND_DSP
          XREF     ENT_LIN1,DS_NUM,DS_NUM1,FIND_DS1,NO_LNTBL,NEXT_ENV
          XREF     REP_CMD,ENT_CMD,ED_COMLN,SKIPSPC,UCASETBL,CUP,CDOWN
-         XREF     GET_INDT,RET_KEY,CMD_T,CMD_B,CMPTABS,CL_COPY
+         XREF     GET_INDT,RET_KEY,CMD_T,CMD_B,CMPTABS,CL_COPY,CMD_Q
 
 * Start of main code         
          
@@ -85,6 +85,176 @@ GET_YINC MOVE.W   $28(A0),D1
          MOVEQ    #0,D0
          RTS
 
+* Parse leading job-wide options before any console opens.
+* In: A6 job data base. A7 points to the return address. The EXEC stack
+*     follows it: channel count, longword channel IDs, then counted string.
+* Out: D0 = 0 or ERR.BP. STARTARG/STARTLEN preserve the remaining portion
+*      for the file parser. GEOMETRY selects STARTWIN for window setup.
+*      CLOSE_EN records whether hosted input should be attempted.
+* Changes D0-D4/A0-A3/CCR. Preserves D5-D7/A4-A7.
+*
+STARTOPT MOVEQ    #0,D0
+         MOVE.W   4(A7),D0
+         LSL.L    #2,D0
+         LEA      6(A7,D0.L),A0
+         MOVE.W   (A0)+,D0
+         CLR.B    CLOSE_EN(A6)
+         CLR.B    GEOMETRY(A6)
+*
+* WINDEF holds the text interior, in width, height, x, y order. Convert
+* it to an outer rectangle so partial overrides use the same coordinates
+* as the command line. In Mode 4, a border of size b adds 2b pixels per
+* horizontal side and b pixels per vertical side.
+*
+         LEA      WINDEF,A1
+         LEA      STARTWIN(A6),A2
+         MOVE.L   (A1)+,(A2)
+         MOVE.L   (A1),4(A2)
+         MOVEQ    #0,D1
+         MOVE.B   BORD_PRM+1,D1
+         ADD.W    D1,D1
+         ADD.W    D1,2(A2)
+         SUB.W    D1,4(A2)
+         LSR.W    #1,D1
+         SUB.W    D1,6(A2)
+         LSL.W    #2,D1
+         ADD.W    D1,(A2)
+*
+* Stop at the first token outside the startup options. The existing
+* loader will interpret that token and everything after it. A suffix
+* attached to an option letter (such as -W+) belongs to that loader.
+*
+SO_NEXT  BSR      SKIPCMD
+         CMPI.W   #2,D0
+         BLO      SO_DONE
+         CMPI.B   #'-',(A0)
+         BNE      SO_DONE
+         CMPI.W   #2,D0
+         BEQ.S    SO_LETTER
+         CMPI.B   #' ',2(A0)
+         BHI      SO_DONE
+SO_LETTER
+         MOVE.B   1(A0),D1
+         ANDI.B   #$DF,D1
+         CMPI.B   #'P',D1
+         BNE.S    SO_GEOM
+         ST       CLOSE_EN(A6)
+         ADDQ.L   #2,A0
+         SUBQ.W   #2,D0
+         BRA.S    SO_NEXT
+*
+* The index in SO_ORDER gives the word offset in STARTWIN: W/H/X/Y.
+*
+SO_GEOM  LEA      SO_ORDER,A1
+         MOVEQ    #0,D3
+SO_FIND  CMP.B    (A1)+,D1
+         BEQ.S    SO_VALUE
+         ADDQ.W   #2,D3
+         CMPI.W   #8,D3
+         BLO.S    SO_FIND
+         BRA.S    SO_DONE
+SO_VALUE MOVE.L   A0,A3            ; Save token start for the -W fallback
+         MOVE.W   D0,D1
+         ADDQ.L   #2,A0
+         SUBQ.W   #2,D0
+         BSR      SKIPCMD
+         BLE.S    SO_NODIG
+         MOVEQ    #0,D4
+SO_DIGIT MOVEQ    #0,D2
+         MOVE.B   (A0)+,D2
+         SUBI.B   #'0',D2
+         CMPI.B   #9,D2
+         BHI.S    SO_NODIG
+         CMPI.L   #32767,D4
+         BHI.S    SO_ADV            ; Consume the token without overflowing
+         MULU     #10,D4
+         ADD.L    D2,D4
+SO_ADV   SUBQ.W   #1,D0
+         BEQ.S    SO_STORE
+         CMPI.B   #' ',(A0)
+         BHI.S    SO_DIGIT
+SO_STORE CMPI.L   #32767,D4
+         BHI.S    SO_BAD
+         MOVE.W   D4,(A2,D3.W)
+         ST       GEOMETRY(A6)
+         BRA      SO_NEXT
+*
+* A width requires a decimal argument. Pass a bare -W back to the file
+* parser so it can still enable word wrap before a filename.
+*
+SO_NODIG TST.W    D3
+         BNE.S    SO_BAD
+         MOVE.L   A3,A0
+         MOVE.W   D1,D0
+SO_DONE  MOVE.L   A0,STARTARG(A6)
+         MOVE.W   D0,STARTLEN(A6)
+         TST.B    GEOMETRY(A6)
+         BEQ.S    SO_OK
+*
+* Reject signed overflow at the right/bottom edge. SD.WDEF will check
+* the display bounds. Remove the border again for WIN_AGN, which builds
+* both the guardian rectangle and the interior used by its consoles.
+*
+         MOVE.W   (A2),D2
+         ADD.W    4(A2),D2
+         BVS.S    SO_BAD
+         MOVE.W   2(A2),D2
+         ADD.W    6(A2),D2
+         BVS.S    SO_BAD
+         MOVEQ    #0,D1
+         MOVE.B   BORD_PRM+1,D1
+         ADD.W    D1,6(A2)
+         ADD.W    D1,D1
+         ADD.W    D1,4(A2)
+         SUB.W    D1,2(A2)
+         ADD.W    D1,D1
+         SUB.W    D1,(A2)
+         CMPI.W   #8,(A2)          ; Room for one character column
+         BLT.S    SO_BAD
+         CMPI.W   #20,2(A2)        ; Room for an edit row and status row
+         BLT.S    SO_BAD
+SO_OK    TST.B    CLOSE_EN(A6)
+         BEQ.S    SO_RETURN
+         QDOS     MT.INF
+         CMPI.L   #'2.71',D2       ; First SMSQ/E with job events
+         BHS.S    SO_RETURN
+         CLR.B    CLOSE_EN(A6)
+SO_RETURN MOVEQ   #0,D0
+         RTS
+SO_BAD   MOVEQ    #ERR.BP,D0
+         RTS
+SO_ORDER DC.B     'WHXY'
+
+* Set up the guardian as the managed primary window. This gives hosted
+* input one pointer channel for the editor and its status area.
+* In: A0 guardian channel, A1 outer rectangle, A6 job data base.
+* Out: CLOSE_EN cleared on failure so input falls back to the console.
+* Changes D0-D3/A1/CCR. Preserves D4-D7/A0/A2-A7.
+* PE_SWDEF retains a pointer to PEDEF in the job's data space. The record
+* stays valid until the guardian channel closes.
+*
+SET_PE   MOVEQ    #0,D1             ; No shadow
+         MOVEQ    #0,D2
+         MOVEQ    #-1,D3
+         QDOS     PE_OUTL
+         TST.L    D0
+         BNE.S    PE_OFF
+         MOVE.L   (A1)+,D2
+         MOVE.L   (A1),D1
+         LEA      PEDEF(A6),A1
+         CLR.L    (A1)              ; No sub-window definition list
+         MOVE.L   D2,4(A1)          ; Main window width and height
+         MOVE.L   D1,8(A1)          ; Main window x and y
+         CLR.L    PE_KEYS(A1)
+         CLR.L    16(A1)
+         CLR.L    20(A1)
+         MOVE.B   #1,PE_KEYS(A1)    ; Keep arrows, Space and Return as keys
+         QDOS     PE_SWDEF
+         TST.L    D0
+         BEQ.S    PE_DONE
+PE_OFF   CLR.B    CLOSE_EN(A6)
+PE_DONE  RTS
+
 * INITIALISATION PROCEDURE
 
 ED_START ADDA.L   A4,A6             ; A6 = start of dataspace
@@ -103,7 +273,10 @@ ED_START ADDA.L   A4,A6             ; A6 = start of dataspace
          MOVE.W   (A0)+,D0
          BEQ.S    NO_REDIR
          ST       REDIR(A6)         ; Signal 'input file redirected' (currently not used)
-NO_REDIR MOVEQ    #-1,D1
+NO_REDIR BSR      STARTOPT
+         MOVE.L   D0,D3
+         BNE      EXIT_ERR
+         MOVEQ    #-1,D1
          MOVEQ    #0,D3
          LEA      CONNAME,A0        ; open guardian console window
          QDOS     IO.OPEN
@@ -113,11 +286,15 @@ NO_REDIR MOVEQ    #-1,D1
          MOVE.B   BORD_PRM,D1       ; Border colour
          MOVEQ    #0,D2
          MOVE.B   BORD_PRM+1,D2     ; Border size
-         LEA      WINDEF,A2       ; Configured window size
+         LEA      WINDEF,A2         ; Configured window size
+         TST.B    GEOMETRY(A6)
+         BEQ.S    WIN_CFG
+         LEA      STARTWIN(A6),A2
+WIN_CFG
          SUBQ.W   #8,A7             ; Temp space for window parms
 WIN_AGN  MOVE.L   A7,A1
-         MOVE.L   (A2),(A1)+        ; Window LHS x,y
-         MOVE.L   4(A2),(A1)+       ; Window size
+         MOVE.L   (A2),(A1)+        ; Interior width and height
+         MOVE.L   4(A2),(A1)+       ; Interior x and y
          MOVE.W   D2,D0             ; Border size
          SUB.W    D0,-(A1)          ; Discount border size from window LHS y
          ADD.W    D0,D0             ; Border width = 2 times size
@@ -130,6 +307,8 @@ WIN_AGN  MOVE.L   A7,A1
          TST.L    D0                ; test for error
          BEQ.S    SET_BORD          ; if OK, continue
          MOVE.L   D0,D3             ; error code to D3
+         TST.B    GEOMETRY(A6)      ; An explicit rectangle must fit
+         BNE      EXIT_ERR
          CMPI.L   #ERR.OR,D3        ; 'Out of range'?
          BNE      EXIT_ERR          ; Exit if other error
          MOVEQ    #4,D1             ; Use default green border
@@ -137,7 +316,11 @@ WIN_AGN  MOVE.L   A7,A1
          LEA      DEFWIN,A2         ; Default window which WILL fit in 512x256
          BRA      WIN_AGN           ; ... and try again
 
-SET_BORD MOVE.B   BORD_PRM+2,D1     ; Get paper colour for guardian window
+SET_BORD TST.B    CLOSE_EN(A6)
+         BEQ.S    SET_PAPER
+         MOVE.L   A7,A1
+         BSR      SET_PE
+SET_PAPER MOVE.B  BORD_PRM+2,D1     ; Get paper colour for guardian window
          QDOS     SD.SETPA
          MOVE.B   BORD_PRM+2,D1     ; Again for strip colour
          QDOS     SD.SETST
@@ -234,10 +417,9 @@ ED_CMDLN CLR.L    ENVSAV(A6)        ; Pointer to saved file environment
          QDOS     SD.POS
          LEA      SIGNON2,A1        ; Copyright message
          BSR      P_MIDDLE
-         MOVE.W   (A7),D0
-         LSL.W    #2,D0
-         LEA      2(A7,D0.W),A0     ; Get ptr to command line
-         MOVE.W   (A0)+,D0          ; And its length
+* Resume the original file parser at the first unconsumed argument.
+         MOVE.L   STARTARG(A6),A0
+         MOVE.W   STARTLEN(A6),D0
          SF       D2
 ED_NFILE LEA      CMDBUF(A6),A1
          SF       D1                ; No filename found yet
@@ -731,14 +913,48 @@ MAINLOOP MOVE.L   TXTWIN(A6),A0
          IF EQ THEN
             BSR      DISPSTAT       ; if not, display regular status
          ENDIF
+         TST.B    CLOSE_EN(A6)
+         BNE.S    MAIN_PE
          MOVEQ    #0,D3
          QDOS     IO.PEND           ; any character pending in input?
          MOVEQ    #-1,D3
          TST.L    D0
          BEQ.S    MAIN_KEY          ; yes, don't print cursor (faster!)
          QDOS     SD.CURE           ; else, enable cursor
-MAIN_KEY QDOS     IO.FBYTE          ; now wait for a keypress...
-         SF       MSGPRNTD(A6)      ; clear flag
+MAIN_KEY QDOS     IO.FBYTE          ; Standalone console input
+         BRA.S    MAIN_GOT
+*
+* In hosted mode the same wait accepts keystrokes and job event 32.
+* Use the guardian for pointer input and restore TXTWIN before calling
+* the existing cursor and key handlers. Modal prompts keep their own
+* reads, so a close request waits until the main editing loop resumes.
+*
+MAIN_PE  QDOS     SD.CURE
+MAIN_PTR MOVE.L   GUARDWIN(A6),A0
+         MOVEQ    #-1,D1
+         MOVE.L   #PE_MASK,D2
+         LEA      PTRREC(A6),A1
+         QDOS     PE_RPTR
+         MOVE.L   TXTWIN(A6),A0
+         TST.L    D0
+         BNE.S    MAIN_PTRERR
+         TST.B    PP_JEVT(A1)
+         BNE.S    MAIN_CLOSE
+         MOVE.B   PP_KEY(A1),D1
+         CMPI.B   #PE_WAKE,D1      ; Ignore pointer strokes and wake-up
+         BLS.S    MAIN_PTR
+         BRA.S    MAIN_GOT
+MAIN_PTRERR
+         CMPI.L   #ERR.NC,D0
+         BEQ.S    MAIN_PTR
+         CLR.B    CLOSE_EN(A6)
+         BRA.S    MAIN_KEY
+MAIN_CLOSE
+         QDOS     SD.CURS
+* Take the same quit path as Q. It commits any buffered line, prompts
+* before discarding changes, and returns to editing if the user declines.
+         BRA      CMD_Q
+MAIN_GOT SF       MSGPRNTD(A6)      ; clear flag
          MOVE.B   D1,D2             ; save keypress
          QDOS     SD.CURS           ; disable cursor again
          MOVE.B   D2,D1             ; now consider keypress
